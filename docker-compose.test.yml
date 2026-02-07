@@ -1,0 +1,84 @@
+services:
+  # PostgreSQL Database for testing
+  postgres-test:
+    image: postgres:15
+    container_name: restaurant-postgres-test
+    environment:
+      POSTGRES_DB: restaurant_test_db
+      POSTGRES_USER: restaurant_test_user
+      POSTGRES_PASSWORD: restaurant_test_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_test_data:/var/lib/postgresql/data
+    networks:
+      - restaurant-test-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U restaurant_test_user -d restaurant_test_db"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Redis for testing
+  redis-test:
+    image: redis:7-alpine
+    container_name: restaurant-redis-test
+    ports:
+      - "6380:6379"
+    networks:
+      - restaurant-test-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Test API
+  api-test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: restaurant-api-test
+    environment:
+      - DATABASE_URL=postgresql://restaurant_test_user:restaurant_test_password@postgres-test:5432/restaurant_test_db
+      - REDIS_URL=redis://redis-test:6379/0
+      - CELERY_BROKER_URL=redis://redis-test:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis-test:6379/2
+      - SECRET_KEY=test-super-secret-jwt-key
+      - ENVIRONMENT=test
+    depends_on:
+      postgres-test:
+        condition: service_healthy
+      redis-test:
+        condition: service_healthy
+    networks:
+      - restaurant-test-network
+    volumes:
+      - ./src:/app/src
+      - ./tests:/app/tests
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8001 --reload
+
+  mock-auth:
+    image: nginx:alpine
+    volumes:
+      - ./tests/mocks/nginx-auth.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8081:80"
+    networks:
+      - restaurant-test-network
+
+  mock-embedding:
+    image: nginx:alpine
+    volumes:
+      - ./tests/mocks/nginx-embedding.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8082:80"
+    networks:
+      - restaurant-test-network
+  
+volumes:
+  postgres_test_data:
+
+networks:
+  restaurant-test-network:
+    driver: bridge

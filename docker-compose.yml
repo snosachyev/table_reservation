@@ -1,0 +1,170 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15
+    container_name: restaurant-postgres
+    environment:
+      POSTGRES_DB: restaurant_db
+      POSTGRES_USER: restaurant_user
+      POSTGRES_PASSWORD: restaurant_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - restaurant-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U restaurant_user -d restaurant_db"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+
+  # PostgreSQL Exporter
+  postgres_exporter:
+    image: prometheuscommunity/postgres-exporter:latest
+    container_name: restaurant-postgres-exporter
+    environment:
+      DATA_SOURCE_NAME: "postgresql://restaurant_user:restaurant_password@postgres:5432/restaurant_db?sslmode=disable"
+    ports:
+      - "9187:9187"
+    networks:
+      - restaurant-network
+    depends_on:
+      - postgres
+
+  # Redis for Celery
+  redis:
+    image: redis:7-alpine
+    container_name: restaurant-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - restaurant-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Redis Exporter
+  redis_exporter:
+    image: oliver006/redis_exporter:latest
+    container_name: restaurant-redis-exporter
+    environment:
+      REDIS_ADDR: "redis:6379"
+    ports:
+      - "9121:9121"
+    networks:
+      - restaurant-network
+    depends_on:
+      - redis
+
+  # FastAPI Application
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: restaurant-api
+    ports:
+      - "8000:8000"
+    environment:
+      - DATABASE_URL=postgresql://restaurant_user:restaurant_password@postgres:5432/restaurant_db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      - SECRET_KEY=your-super-secret-jwt-key-change-this-in-production
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - restaurant-network
+    volumes:
+      - ./src:/app/src
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Celery Worker
+  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: restaurant-celery-worker
+    environment:
+      - DATABASE_URL=postgresql://restaurant_user:restaurant_password@postgres:5432/restaurant_db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - restaurant-network
+    volumes:
+      - ./src:/app/src
+    command: python -m celery -A src.infrastructure.celery.celery_app worker --loglevel=info
+
+  # Prometheus for monitoring
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: restaurant-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+    networks:
+      - restaurant-network
+
+  # Grafana for visualization
+  grafana:
+    image: grafana/grafana:latest
+    container_name: restaurant-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/dashboards:/etc/grafana/provisioning/dashboards
+      - ./monitoring/grafana/datasources:/etc/grafana/provisioning/datasources
+    networks:
+      - restaurant-network
+    depends_on:
+      - prometheus
+
+  # Vector for structured logging and metrics aggregation
+  vector:
+    image: timberio/vector:0.37.0-alpine
+    container_name: restaurant-vector
+    ports:
+      - "8686:8686"
+    environment:
+      - ENVIRONMENT=development
+    volumes:
+      - ./monitoring/vector.yaml:/etc/vector/vector.yaml
+      - vector_data:/var/lib/vector
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - restaurant-network
+    depends_on:
+      - api
+      - celery-worker
+
+volumes:
+  postgres_data:
+  prometheus_data:
+  grafana_data:
+  vector_data:
+
+networks:
+  restaurant-network:
+    driver: bridge
