@@ -1,0 +1,72 @@
+# Vector configuration for structured logging and metrics
+
+sources:
+  docker_logs:
+    type: docker_logs
+    include_containers:
+      - restaurant-api
+      - restaurant-celery-worker
+      - postgres
+      - redis
+
+  prometheus_metrics:
+    type: prometheus_scrape
+    endpoints:
+      - http://api:8000/metrics
+      - http://postgres:5432/metrics
+      - http://redis:6379/info
+    scrape_interval_secs: 15
+
+transforms:
+  parse_json:
+    type: json_parser
+    inputs: [docker_logs]
+    field: message
+    drop_invalid: true
+
+  add_metadata:
+    type: remap
+    inputs: [parse_json, prometheus_metrics]
+    source: |
+      .service = "restaurant-reservation"
+      .environment = get_env_var("ENVIRONMENT", "development")
+      .timestamp = now()
+      if exists(.container_name) {
+        .container = .container_name
+      }
+
+  filter_metrics:
+    type: filter
+    inputs: [add_metadata]
+    condition: |
+      exists(.metric) || exists(.value)
+
+  filter_logs:
+    type: filter
+    inputs: [add_metadata]
+    condition: |
+      exists(.message) || exists(.level)
+
+sinks:
+  console:
+    type: console
+    inputs: [filter_logs]
+    encoding:
+      codec: json
+
+  prometheus_remote_write:
+    type: prometheus_remote_write
+    inputs: [filter_metrics]
+    endpoint: "http://prometheus:9090/api/v1/write"
+    default_namespace: "restaurant"
+
+  grafana_loki:
+    type: loki
+    inputs: [filter_logs]
+    endpoint: "http://grafana:3100"
+    labels:
+      service: "{{ service }}"
+      environment: "{{ environment }}"
+      container: "{{ container }}"
+    encoding:
+      codec: json
